@@ -14,7 +14,7 @@ export default function PlaceholderScreen({ title, description }: PlaceholderScr
       <View style={styles.container}>
         <Text style={styles.title}>{title}</Text>
         <Text style={styles.description}>{description}</Text>
-        <Link href="/(tabs)/index" asChild>
+        <Link href="/" asChild>
           <Pressable style={styles.button}>
             <Text style={styles.buttonText}>Back to home</Text>
           </Pressable>

@@ -845,10 +845,7 @@ export default function DashboardScreen() {
 
     return (
         <SafeAreaView style={styles.safeArea}>
-            <StatusBar
-                barStyle="dark-content"
-                backgroundColor={colors.background}
-            />
+            <StatusBar barStyle="dark-content" />
 
             <ScrollView
                 contentContainerStyle={styles.scrollContent}

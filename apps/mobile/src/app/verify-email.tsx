@@ -60,7 +60,7 @@ export default function VerifyEmailScreen() {
                 return;
             }
 
-            router.replace("/dashboard");
+            router.replace("/purchaser-dashboard"); 
         } catch (error) {
             Alert.alert(
                 "Verification failed",
@@ -93,10 +93,7 @@ export default function VerifyEmailScreen() {
 
     return (
         <SafeAreaView style={styles.safeArea}>
-            <StatusBar
-                barStyle="dark-content"
-                backgroundColor={colors.background}
-            />
+            <StatusBar barStyle="dark-content" />
 
             <KeyboardAvoidingView
                 style={styles.keyboard}
@@ -157,6 +154,7 @@ export default function VerifyEmailScreen() {
                             onPress={handleVerify}
                             disabled={loading}
                         >
+
                             {loading ? (
                                 <ActivityIndicator color="#FFFFFF" />
                             ) : (

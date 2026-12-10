@@ -18,6 +18,8 @@ Health: `GET http://localhost:4000/api/health`.
 - `POST /api/sessions/:sessionId/recordings` multipart field `audio`; stores audio, transcribes, translates and proposes a follow-up.
 - `POST /api/recordings/:recordingId/save` `{ "title": "...", "transcript": "...", "translation": "...", "visibility": "PRIVATE" }`
 - `GET /api/memories`
+- `POST /api/gifts/:giftId/coupon/validate` `{ "code": "FIRSTGIFT" }` validates the first-gift coupon and returns the INR discount quote.
+- `POST /api/gifts/:giftId/payment/order` `{ "couponCode": "FIRSTGIFT" }` creates a Razorpay order with the server-calculated discount. `FIRSTGIFT` gives ₹1,500 off once per purchaser, on their first gift purchase.
 
 All routes except health and development bootstrap require `Authorization: Bearer <token>`.
 

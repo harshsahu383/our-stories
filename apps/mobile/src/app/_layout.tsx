@@ -1,5 +1,5 @@
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import {
   DarkTheme,
@@ -30,6 +30,7 @@ export default function RootLayout() {
 
   const [authReady, setAuthReady] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
+  const routeCheckInProgress = useRef(false);
 
   // Validate the saved session once when the app starts.
   useEffect(() => {
@@ -75,6 +76,7 @@ export default function RootLayout() {
 
   // Protect private routes without redirecting users
   // away from Signup, Login, or Email Verification.
+  // Protect private routes and validate sessions after login.
   useEffect(() => {
     if (!authReady) return;
 
@@ -87,9 +89,46 @@ export default function RootLayout() {
       firstSegment === 'activate-gift' ||
       firstSegment === undefined;
 
-    if (!authenticated && !isPublicRoute) {
-      router.replace('/');
+    if (isPublicRoute || authenticated || routeCheckInProgress.current) {
+      return;
     }
+
+    let mounted = true;
+
+    async function validateRouteSession() {
+      routeCheckInProgress.current = true;
+
+      try {
+        const hasToken = await restoreAuthSession();
+
+        if (!hasToken) {
+          throw new Error('No authentication token found.');
+        }
+
+        await getCurrentUser();
+
+        if (mounted) {
+          setAuthenticated(true);
+        }
+      } catch (error) {
+        console.error('Private route authentication failed:', error);
+
+        await clearAuthSession();
+
+        if (mounted) {
+          setAuthenticated(false);
+          router.replace('/');
+        }
+      } finally {
+        routeCheckInProgress.current = false;
+      }
+    }
+
+    void validateRouteSession();
+
+    return () => {
+      mounted = false;
+    };
   }, [authReady, authenticated, segments, router]);
 
   if (!authReady) {

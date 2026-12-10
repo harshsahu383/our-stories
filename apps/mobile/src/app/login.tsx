@@ -49,15 +49,16 @@ export default function LoginScreen() {
         password,
       });
 
-      if (user.role !== "PURCHASER") {
+      if (user.role === "PURCHASER") {
+        router.replace("/purchaser-dashboard");
+      } else if (user.role === "RECIPIENT") {
+        router.replace("/dashboard");
+      } else {
         Alert.alert(
           "Account unavailable",
-          "This login is for purchaser accounts."
+          "This account does not have access to the mobile app."
         );
-        return;
       }
-
-      router.replace("/dashboard");
     } catch (error) {
       Alert.alert(
         "Login failed",
@@ -72,10 +73,7 @@ export default function LoginScreen() {
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      <StatusBar
-        barStyle="dark-content"
-        backgroundColor={colors.background}
-      />
+      <StatusBar barStyle="dark-content" />
 
       <KeyboardAvoidingView
         style={styles.keyboardContainer}
@@ -203,8 +201,12 @@ export default function LoginScreen() {
               </Pressable>
 
               <Pressable
-                onPress={() => router.push("/forgot-password")}
-                disabled={loading}
+                onPress={() =>
+                  Alert.alert(
+                    'Coming soon',
+                    'Password recovery will be available soon.'
+                  )
+                }
               >
                 <Text style={styles.forgotText}>Forgot password?</Text>
               </Pressable>

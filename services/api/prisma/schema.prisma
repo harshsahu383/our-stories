@@ -19,6 +19,12 @@ enum EmailOtpPurpose {
   GIFT_ACTIVATION
 }
 
+enum CouponRedemptionStatus {
+  RESERVED
+  REDEEMED
+  RELEASED
+}
+
 enum FollowUpStatus {
   PENDING
   GENERATING
@@ -61,6 +67,19 @@ enum AnswerType {
   AI_FOLLOW_UP
 }
 
+enum PaymentProvider {
+  RAZORPAY
+  PAYU
+}
+
+enum PaymentStatus {
+  CREATED
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  REFUNDED
+}
+
 model User {
   id                String     @id @default(cuid())
   name              String
@@ -77,6 +96,7 @@ model User {
 
   sessions      StorySession[]
   memories      Memory[]
+  couponRedemptions CouponRedemption[]
   giftsCreated  Gift[]         @relation("GiftPurchaser")
   giftsReceived Gift[]         @relation("GiftRecipient")
 }
@@ -94,15 +114,16 @@ model Gift {
   recipientPhone         String?
   personalNote           String?
 
-  status      GiftStatus @default(PENDING_PAYMENT)
-  paidAt      DateTime?
-  activatedAt DateTime?
-  createdAt   DateTime   @default(now())
-  updatedAt   DateTime   @updatedAt
-
+  status        GiftStatus     @default(PENDING_PAYMENT)
+  paidAt        DateTime?
+  activatedAt   DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
   purchaser     User           @relation("GiftPurchaser", fields: [purchaserId], references: [id])
   recipient     User?          @relation("GiftRecipient", fields: [recipientId], references: [id])
   storySessions StorySession[]
+  couponRedemption CouponRedemption?
+  payments      Payment[]
 
   @@index([purchaserId, createdAt])
   @@index([recipientEmail])
@@ -228,4 +249,51 @@ model EmailOtp {
 
   @@index([userId, purpose, createdAt])
   @@index([expiresAt])
+}
+
+model Payment {
+  id                String          @id @default(cuid())
+  giftId            String
+  provider          PaymentProvider @default(RAZORPAY)
+  providerOrderId   String          @unique
+  providerPaymentId String?         @unique
+  amount            Int
+  currency          String          @default("INR")
+  status            PaymentStatus   @default(CREATED)
+  failureReason     String?
+  capturedAt        DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  couponCode     String?
+  discountAmount Int     @default(0)
+
+  gift Gift @relation(fields: [giftId], references: [id])
+
+  @@index([giftId, createdAt])
+  @@index([status])
+}
+
+model CouponRedemption {
+  id               String                 @id @default(cuid())
+  code             String
+  purchaserId      String
+  giftId           String                 @unique
+  razorpayOrderId  String?                @unique
+
+  subtotalAmount   Int
+  discountAmount   Int
+  totalAmount      Int
+
+  status           CouponRedemptionStatus @default(RESERVED)
+  reservedUntil    DateTime?
+  redeemedAt       DateTime?
+
+  createdAt        DateTime               @default(now())
+  updatedAt        DateTime               @updatedAt
+
+  purchaser User @relation(fields: [purchaserId], references: [id])
+  gift      Gift @relation(fields: [giftId], references: [id])
+
+  @@unique([code, purchaserId])
+  @@index([status, reservedUntil])
 }

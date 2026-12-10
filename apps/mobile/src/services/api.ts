@@ -2,7 +2,8 @@
 import * as SecureStore from 'expo-secure-store';
 import * as FileSystem from 'expo-file-system/legacy';
 
-const API_URL = 'http://192.168.1.10:4000';
+const API_URL =
+  process.env.EXPO_PUBLIC_API_URL || 'http://192.168.1.25:4000';
 const AUTH_TOKEN_KEY = 'our_stories_auth_token';
 
 const REQUEST_TIMEOUT_MS = 30000;
@@ -543,4 +544,173 @@ export async function getMemories() {
   return request<{
     memories: Memory[];
   }>('/memories');
+}
+
+
+
+export type GiftStatus =
+  | 'PENDING_PAYMENT'
+  | 'PAYMENT_FAILED'
+  | 'PAID'
+  | 'ACTIVATED'
+  | 'CANCELLED'
+  | 'REFUNDED';
+
+export type Gift = {
+  id: string;
+  recipientName: string | null;
+  recipientEmail: string | null;
+  status: GiftStatus;
+  createdAt: string;
+  code?: string;
+  paidAt?: string | null;
+  activatedAt?: string | null;
+   recipientPhone?: string | null;
+  personalNote?: string | null;
+};
+
+
+
+export type RazorpayOrderResponse = {
+  message: string;
+  keyId: string;
+  giftId: string;
+  subtotalAmount: number;
+  discountAmount: number;
+  totalAmount: number;
+  couponCode: string | null;
+  payment: {
+    id: string;
+    providerOrderId: string;
+    amount: number;
+    currency: string;
+    status: string;
+    couponCode?: string | null;
+    discountAmount?: number;
+  };
+  order: {
+    id: string;
+    amount: number;
+    currency: string;
+  };
+};
+
+export type FirstGiftCouponQuote = {
+  valid: true;
+  code: string;
+  subtotalAmount: number;
+  discountAmount: number;
+  totalAmount: number;
+  currency: 'INR';
+};
+
+export type RazorpayVerificationResponse = {
+  message: string;
+  paymentStatus: 'CAPTURED';
+  gift: Gift & {
+    paidAt: string | null;
+  };
+};
+
+export type RazorpayPaymentDetails = {
+  razorpay_payment_id: string;
+  razorpay_order_id: string;
+  razorpay_signature: string;
+};
+
+
+export async function createGift(data: {
+  recipientName: string;
+  recipientEmail: string;
+  recipientPhone?: string;
+  personalNote?: string;
+}): Promise<{ message: string; gift: Gift }> {
+  return request('/gifts', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+
+export async function createRazorpayOrder(
+  giftId: string,
+  couponCode?: string
+): Promise<RazorpayOrderResponse> {
+  return request(`/gifts/${giftId}/payment/order`, {
+    method: 'POST',
+    body: JSON.stringify(couponCode ? { couponCode } : {}),
+  });
+}
+
+export async function validateFirstGiftCoupon(
+  giftId: string,
+  code: string
+): Promise<FirstGiftCouponQuote> {
+  return request(`/gifts/${giftId}/coupon/validate`, {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  });
+}
+
+export async function verifyRazorpayPayment(
+  giftId: string,
+  paymentDetails: RazorpayPaymentDetails
+): Promise<RazorpayVerificationResponse> {
+  return request(`/gifts/${giftId}/payment/verify`, {
+    method: 'POST',
+    body: JSON.stringify(paymentDetails),
+  });
+}
+
+
+export async function makeMockGiftPayment(
+  giftId: string,
+  outcome: 'SUCCESS' | 'FAILED' | 'PENDING'
+): Promise<{ message: string; gift: Gift }> {
+  return request(`/gifts/${giftId}/mock-payment`, {
+    method: 'POST',
+    body: JSON.stringify({ outcome }),
+  });
+}
+
+export async function getPurchaserGifts(): Promise<{ gifts: Gift[] }> {
+  return request('/gifts');
+}
+
+// --------------------------------------------------
+// GIFT ACTIVATION
+// --------------------------------------------------
+
+export async function requestGiftActivation(data: {
+  code: string;
+  email: string;
+}) {
+  return request<{
+    message: string;
+    email: string;
+    passwordRequired: boolean;
+  }>('/gifts/activation/request', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
+export async function verifyGiftActivation(data: {
+  code: string;
+  email: string;
+  otp: string;
+  password?: string;
+}): Promise<AuthUser> {
+  const result = await request<{
+    message: string;
+    token: string;
+    user: AuthUser;
+  }>('/gifts/activation/verify', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+
+  await saveAuthToken(result.token);
+
+  return result.user;
 }

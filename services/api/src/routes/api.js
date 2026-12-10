@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-
+import Razorpay from 'razorpay';
 import { prisma } from '../config/prisma.js';
 import { requireAuth } from '../middleware/auth.js';
 import { saveAudio } from '../services/storage.js';
@@ -28,6 +28,9 @@ const OTP_EXPIRY_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_MAX_SENDS_PER_HOUR = 5;
 const OTP_RESEND_COOLDOWN_SECONDS = 60;
+const FIRST_GIFT_COUPON = 'FIRSTGIFT';
+const FIRST_GIFT_DISCOUNT_PAISE = 150000;
+const COUPON_RESERVATION_MINUTES = 15;
 
 function hashOtp(code, purpose, userId) {
   const secret = process.env.OTP_SECRET;
@@ -195,7 +198,53 @@ async function checkEmailOtp(user, purpose, code) {
 
   return { valid: true, otp };
 }
+async function checkFirstGiftCoupon(tx, purchaserId, giftId) {
+  const existing = await tx.couponRedemption.findUnique({
+    where: {
+      code_purchaserId: {
+        code: FIRST_GIFT_COUPON,
+        purchaserId,
+      },
+    },
+  });
 
+  if (existing?.status === 'REDEEMED') {
+    throw new Error('COUPON_ALREADY_USED');
+  }
+
+  const previousPayment = await tx.payment.findFirst({
+    where: {
+      status: 'CAPTURED',
+      gift: {
+        is: { purchaserId },
+      },
+    },
+    select: { id: true },
+  });
+
+  const previousGift = await tx.gift.findFirst({
+    where: {
+      purchaserId,
+      status: { in: ['PAID', 'ACTIVATED', 'REFUNDED'] },
+    },
+    select: { id: true },
+  });
+
+  if (previousPayment || previousGift) {
+    throw new Error('COUPON_NOT_FIRST_PURCHASE');
+  }
+
+  if (
+    existing?.status === 'RESERVED' &&
+    existing.reservedUntil &&
+    existing.reservedUntil > new Date() &&
+    existing.giftId !== giftId
+  ) {
+    throw new Error('COUPON_RESERVED');
+  }
+
+  return existing;
+}
 
 async function hashPassword(password) {
   const salt = randomBytes(16).toString('hex');
@@ -589,6 +638,8 @@ router.post('/auth/resend-verification', async (req, res, next) => {
     next(error);
   }
 });
+
+
 // Restore the currently authenticated user
 router.get('/auth/me', requireAuth, async (req, res, next) => {
   try {
@@ -605,6 +656,39 @@ router.get('/auth/me', requireAuth, async (req, res, next) => {
     return res.json({
       user: publicUser(user),
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Get gifts created by the authenticated purchaser.
+router.get('/gifts', requireAuth, async (req, res, next) => {
+  try {
+    if (req.user.role !== 'PURCHASER') {
+      return res.status(403).json({
+        error: 'Only purchasers can view their gifts.',
+      });
+    }
+
+    const gifts = await prisma.gift.findMany({
+      where: {
+        purchaserId: req.user.id,
+      },
+      select: {
+        id: true,
+        recipientName: true,
+        recipientEmail: true,
+        status: true,
+        createdAt: true,
+        paidAt: true,
+        activatedAt: true,
+      },
+      orderBy: {
+        createdAt: 'desc',
+      },
+    });
+
+    return res.json({ gifts });
   } catch (error) {
     next(error);
   }
@@ -676,6 +760,617 @@ router.post('/gifts', requireAuth, async (req, res, next) => {
     next(error);
   }
 });
+ 
+router.post(
+  '/gifts/:giftId/coupon/validate',
+  requireAuth,
+  async (req, res, next) => {
+    try {
+      if (req.user.role !== 'PURCHASER') {
+        return res.status(403).json({ error: 'Only purchasers can use coupons.' });
+      }
+
+      const parsed = z.object({
+        code: z.string().trim().min(1).max(40),
+      }).safeParse(req.body);
+
+      if (!parsed.success || parsed.data.code.toUpperCase() !== FIRST_GIFT_COUPON) {
+        return res.status(400).json({ error: 'Invalid coupon code.' });
+      }
+
+      const gift = await prisma.gift.findFirst({
+        where: {
+          id: req.params.giftId,
+          purchaserId: req.user.id,
+        },
+      });
+
+      if (!gift || !['PENDING_PAYMENT', 'PAYMENT_FAILED'].includes(gift.status)) {
+        return res.status(404).json({ error: 'Gift not available for payment.' });
+      }
+
+      await checkFirstGiftCoupon(prisma, req.user.id, gift.id);
+
+      const subtotalAmount = Number(process.env.GIFT_PRICE_PAISE);
+
+      if (!Number.isSafeInteger(subtotalAmount) || subtotalAmount <= 0) {
+        return res.status(500).json({ error: 'Gift price is not configured correctly.' });
+      }
+
+      const discountAmount = Math.min(
+        FIRST_GIFT_DISCOUNT_PAISE,
+        subtotalAmount
+      );
+
+      return res.json({
+        valid: true,
+        code: FIRST_GIFT_COUPON,
+        subtotalAmount,
+        discountAmount,
+        totalAmount: subtotalAmount - discountAmount,
+        currency: 'INR',
+      });
+    } catch (error) {
+      if (error.message === 'COUPON_ALREADY_USED') {
+        return res.status(409).json({ error: 'You have already used this coupon.' });
+      }
+
+      if (error.message === 'COUPON_NOT_FIRST_PURCHASE') {
+        return res.status(409).json({ error: 'This coupon is only available on your first gift purchase.' });
+      }
+
+      if (error.message === 'COUPON_RESERVED') {
+        return res.status(409).json({ error: 'This coupon is currently reserved for another gift checkout.' });
+      }
+
+      next(error);
+    }
+  }
+);
+
+// Create a Razorpay order for a purchaser's pending gift.
+router.post(
+  '/gifts/:giftId/payment/order',
+  requireAuth,
+  async (req, res, next) => {
+    try {
+      if (req.user.role !== 'PURCHASER') {
+        return res.status(403).json({
+          error: 'Only purchasers can pay for gifts.',
+        });
+      }
+
+      const parsed = z.object({
+        couponCode: z.string().trim().min(1).max(40).optional(),
+      }).safeParse(req.body ?? {});
+
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid coupon code.' });
+      }
+
+      const couponCode = parsed.data.couponCode?.toUpperCase() ?? null;
+
+      if (couponCode && couponCode !== FIRST_GIFT_COUPON) {
+        return res.status(400).json({ error: 'Invalid coupon code.' });
+      }
+
+      const keyId = process.env.RAZORPAY_KEY_ID;
+      const keySecret = process.env.RAZORPAY_KEY_SECRET;
+      const subtotalAmount = Number(process.env.GIFT_PRICE_PAISE);
+
+      if (!keyId || !keySecret) {
+        return res.status(503).json({
+          error: 'Razorpay is not configured on the server.',
+        });
+      }
+
+      if (!Number.isSafeInteger(subtotalAmount) || subtotalAmount <= 0) {
+        return res.status(500).json({
+          error: 'Gift price is not configured correctly.',
+        });
+      }
+
+      // Confirm this gift belongs to the logged-in purchaser.
+      const gift = await prisma.gift.findFirst({
+        where: {
+          id: req.params.giftId,
+          purchaserId: req.user.id,
+        },
+        select: {
+          id: true,
+          status: true,
+          recipientEmail: true,
+        },
+      });
+
+      if (!gift) {
+        return res.status(404).json({
+          error: 'Gift not found.',
+        });
+      }
+
+      if (!['PENDING_PAYMENT', 'PAYMENT_FAILED'].includes(gift.status)) {
+        return res.status(409).json({
+          error: 'This gift cannot be paid for in its current state.',
+        });
+      }
+
+      let discountAmount = 0;
+      let couponReservation = null;
+
+      if (couponCode) {
+        discountAmount = Math.min(
+          FIRST_GIFT_DISCOUNT_PAISE,
+          subtotalAmount
+        );
+
+        try {
+          couponReservation = await prisma.$transaction(async (tx) => {
+            const existing = await checkFirstGiftCoupon(
+              tx,
+              req.user.id,
+              gift.id
+            );
+            const now = new Date();
+            const reservedUntil = new Date(
+              now.getTime() + COUPON_RESERVATION_MINUTES * 60 * 1000
+            );
+
+            if (
+              existing?.status === 'RESERVED' &&
+              existing.reservedUntil &&
+              existing.reservedUntil > now
+            ) {
+              if (existing.giftId !== gift.id) {
+                throw new Error('COUPON_RESERVED');
+              }
+
+              if (existing.razorpayOrderId) {
+                const existingPayment = await tx.payment.findUnique({
+                  where: { providerOrderId: existing.razorpayOrderId },
+                  select: {
+                    id: true,
+                    providerOrderId: true,
+                    amount: true,
+                    currency: true,
+                    status: true,
+                    couponCode: true,
+                    discountAmount: true,
+                  },
+                });
+
+                if (existingPayment?.status === 'CREATED') {
+                  return { existingPayment };
+                }
+              }
+
+              throw new Error('COUPON_RESERVED');
+            }
+
+            const reservationData = {
+              giftId: gift.id,
+              razorpayOrderId: null,
+              subtotalAmount,
+              discountAmount,
+              totalAmount: subtotalAmount - discountAmount,
+              status: 'RESERVED',
+              reservedUntil,
+              redeemedAt: null,
+            };
+
+            if (existing) {
+              const updated = await tx.couponRedemption.updateMany({
+                where: {
+                  id: existing.id,
+                  status: { in: ['RESERVED', 'RELEASED'] },
+                  ...(existing.status === 'RESERVED'
+                    ? { reservedUntil: { lte: now } }
+                    : {}),
+                },
+                data: reservationData,
+              });
+
+              if (updated.count !== 1) {
+                throw new Error('COUPON_RESERVED');
+              }
+
+              return {
+                reservationId: existing.id,
+              };
+            }
+
+            const created = await tx.couponRedemption.create({
+              data: {
+                code: FIRST_GIFT_COUPON,
+                purchaserId: req.user.id,
+                ...reservationData,
+              },
+              select: { id: true },
+            });
+
+            return { reservationId: created.id };
+          });
+        } catch (error) {
+          if (error.message === 'COUPON_ALREADY_USED') {
+            return res.status(409).json({ error: 'You have already used this coupon.' });
+          }
+
+          if (error.message === 'COUPON_NOT_FIRST_PURCHASE') {
+            return res.status(409).json({ error: 'This coupon is only available on your first gift purchase.' });
+          }
+
+          if (error.message === 'COUPON_RESERVED' || error.code === 'P2002') {
+            return res.status(409).json({ error: 'This coupon is currently reserved for another gift checkout.' });
+          }
+
+          throw error;
+        }
+
+        if (couponReservation.existingPayment) {
+          const payment = couponReservation.existingPayment;
+
+          return res.json({
+            message: 'Existing payment order returned.',
+            keyId,
+            giftId: gift.id,
+            payment,
+            order: {
+              id: payment.providerOrderId,
+              amount: payment.amount,
+              currency: payment.currency,
+            },
+            subtotalAmount,
+            discountAmount,
+            totalAmount: payment.amount,
+            couponCode,
+          });
+        }
+      }
+
+      // Create the order using server-side credentials.
+      const razorpay = new Razorpay({
+        key_id: keyId,
+        key_secret: keySecret,
+      });
+
+      let order;
+      let payment;
+
+      try {
+        order = await razorpay.orders.create({
+          amount: subtotalAmount - discountAmount,
+          currency: 'INR',
+          receipt: `gift_${gift.id}`,
+          notes: {
+            giftId: gift.id,
+            purchaserId: req.user.id,
+            ...(couponCode ? { couponCode } : {}),
+          },
+        });
+
+        payment = await prisma.$transaction(async (tx) => {
+          const createdPayment = await tx.payment.create({
+            data: {
+              giftId: gift.id,
+              provider: 'RAZORPAY',
+              providerOrderId: order.id,
+              amount: order.amount,
+              currency: order.currency,
+              status: 'CREATED',
+              couponCode,
+              discountAmount,
+            },
+            select: {
+              id: true,
+              providerOrderId: true,
+              amount: true,
+              currency: true,
+              status: true,
+              couponCode: true,
+              discountAmount: true,
+            },
+          });
+
+          if (couponReservation?.reservationId) {
+            await tx.couponRedemption.update({
+              where: { id: couponReservation.reservationId },
+              data: { razorpayOrderId: order.id },
+            });
+          }
+
+          return createdPayment;
+        });
+      } catch (error) {
+        if (couponReservation?.reservationId) {
+          await prisma.couponRedemption.updateMany({
+            where: {
+              id: couponReservation.reservationId,
+              status: 'RESERVED',
+              razorpayOrderId: null,
+            },
+            data: {
+              status: 'RELEASED',
+              reservedUntil: null,
+            },
+          });
+        }
+
+        throw error;
+      }
+
+      return res.status(201).json({
+        message: 'Payment order created successfully.',
+        keyId,
+        giftId: gift.id,
+        payment,
+        order: {
+          id: order.id,
+          amount: order.amount,
+          currency: order.currency,
+        },
+        subtotalAmount,
+        discountAmount,
+        totalAmount: order.amount,
+        couponCode,
+      });
+    } catch (error) {
+      if (error.message === 'COUPON_RESERVED') {
+        return res.status(409).json({ error: 'This coupon is currently reserved for another gift checkout.' });
+      }
+
+      console.error('[RAZORPAY_ORDER_ERROR]', error);
+      next(error);
+    }
+  }
+);
+
+// Verify a Razorpay payment and mark the gift as paid.
+router.post(
+  '/gifts/:giftId/payment/verify',
+  requireAuth,
+  async (req, res, next) => {
+    try {
+      if (req.user.role !== 'PURCHASER') {
+        return res.status(403).json({
+          error: 'Only purchasers can verify gift payments.',
+        });
+      }
+
+      const parsed = z.object({
+        razorpay_order_id: z.string().min(1),
+        razorpay_payment_id: z.string().min(1),
+        razorpay_signature: z.string().regex(/^[a-f0-9]{64}$/i),
+      }).safeParse(req.body);
+
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: 'Invalid Razorpay payment details.',
+        });
+      }
+
+      const {
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: signature,
+      } = parsed.data;
+
+      const keyId = process.env.RAZORPAY_KEY_ID;
+      const keySecret = process.env.RAZORPAY_KEY_SECRET;
+
+      if (!keyId || !keySecret) {
+        return res.status(503).json({
+          error: 'Razorpay is not configured.',
+        });
+      }
+
+      // Find the order and ensure it belongs to this purchaser
+      // and the gift specified in the URL.
+      const paymentRecord = await prisma.payment.findFirst({
+        where: {
+          providerOrderId: orderId,
+          provider: 'RAZORPAY',
+          giftId: req.params.giftId,
+          gift: {
+            is: {
+              purchaserId: req.user.id,
+            },
+          },
+        },
+        include: {
+          gift: true,
+        },
+      });
+
+      if (!paymentRecord) {
+        return res.status(404).json({
+          error: 'Payment order not found.',
+        });
+      }
+
+      // Idempotency: a previously verified payment stays successful.
+      if (
+        paymentRecord.status === 'CAPTURED' &&
+        paymentRecord.providerPaymentId === paymentId &&
+        paymentRecord.gift.status === 'PAID'
+      ) {
+        return res.json({
+          message: 'Payment already verified.',
+          paymentStatus: 'CAPTURED',
+          gift: {
+            id: paymentRecord.gift.id,
+            status: paymentRecord.gift.status,
+            paidAt: paymentRecord.gift.paidAt,
+            code: paymentRecord.gift.code,
+            recipientName: paymentRecord.gift.recipientName,
+            recipientEmail: paymentRecord.gift.recipientEmail,
+            recipientPhone: paymentRecord.gift.recipientPhone,
+            personalNote: paymentRecord.gift.personalNote,
+          },
+        });
+      }
+
+      // Verify Razorpay's HMAC SHA256 signature.
+      const expectedSignature = createHmac('sha256', keySecret)
+        .update(`${orderId}|${paymentId}`)
+        .digest('hex');
+
+      if (!safeHashCompare(expectedSignature, signature)) {
+        return res.status(400).json({
+          error: 'Payment signature verification failed.',
+        });
+      }
+
+      if (
+        !['CREATED', 'AUTHORIZED'].includes(paymentRecord.status) ||
+        !['PENDING_PAYMENT', 'PAYMENT_FAILED'].includes(
+          paymentRecord.gift.status
+        )
+      ) {
+        return res.status(409).json({
+          error: 'This gift or payment cannot be verified in its current state.',
+        });
+      }
+
+      // Confirm payment details directly with Razorpay.
+      const razorpay = new Razorpay({
+        key_id: keyId,
+        key_secret: keySecret,
+      });
+
+      const razorpayPayment = await razorpay.payments.fetch(paymentId);
+
+      if (
+        razorpayPayment.order_id !== orderId ||
+        razorpayPayment.amount !== paymentRecord.amount ||
+        razorpayPayment.currency !== paymentRecord.currency
+      ) {
+        return res.status(400).json({
+          error: 'Payment details do not match the order.',
+        });
+      }
+
+      // Only captured payments can activate a gift.
+      if (razorpayPayment.status !== 'captured') {
+        return res.status(409).json({
+          error: 'Payment is not captured yet. Please check again shortly.',
+          paymentStatus: razorpayPayment.status,
+        });
+      }
+
+      // Atomically capture the payment and mark the gift as paid.
+      const result = await prisma.$transaction(async (tx) => {
+        const updatedPayment = await tx.payment.updateMany({
+          where: {
+            id: paymentRecord.id,
+            status: {
+              in: ['CREATED', 'AUTHORIZED'],
+            },
+          },
+          data: {
+            providerPaymentId: paymentId,
+            status: 'CAPTURED',
+            capturedAt: new Date(),
+            failureReason: null,
+          },
+        });
+
+        if (updatedPayment.count !== 1) {
+          throw new Error('PAYMENT_STATE_CHANGED');
+        }
+
+        const updatedGift = await tx.gift.updateMany({
+          where: {
+            id: paymentRecord.giftId,
+            purchaserId: req.user.id,
+            status: {
+              in: ['PENDING_PAYMENT', 'PAYMENT_FAILED'],
+            },
+          },
+          data: {
+            status: 'PAID',
+            paidAt: new Date(),
+            recipientEmailReserved:
+              paymentRecord.gift.recipientEmail.toLowerCase(),
+          },
+        });
+
+        if (updatedGift.count !== 1) {
+          throw new Error('GIFT_STATE_CHANGED');
+        }
+
+        if (paymentRecord.couponCode) {
+          const updatedRedemption = await tx.couponRedemption.updateMany({
+            where: {
+              code: paymentRecord.couponCode,
+              purchaserId: req.user.id,
+              giftId: paymentRecord.giftId,
+              razorpayOrderId: orderId,
+              status: 'RESERVED',
+            },
+            data: {
+              status: 'REDEEMED',
+              reservedUntil: null,
+              redeemedAt: new Date(),
+            },
+          });
+
+          if (updatedRedemption.count !== 1) {
+            throw new Error('COUPON_RESERVATION_CHANGED');
+          }
+        }
+
+        return tx.gift.findUnique({
+          where: {
+            id: paymentRecord.giftId,
+          },
+          select: {
+            id: true,
+            status: true,
+            paidAt: true,
+            code: true,
+            recipientName: true,
+            recipientEmail: true,
+            recipientPhone: true,
+            personalNote: true,
+          },
+        });
+      });
+
+      return res.json({
+        message: 'Payment verified successfully.',
+        paymentStatus: 'CAPTURED',
+        gift: result,
+      });
+    } catch (error) {
+      if (error.message === 'PAYMENT_STATE_CHANGED') {
+        return res.status(409).json({
+          error: 'Payment verification is already being processed.',
+        });
+      }
+
+      if (error.message === 'GIFT_STATE_CHANGED') {
+        return res.status(409).json({
+          error: 'Gift status changed. Please refresh your gifts.',
+        });
+      }
+
+      if (error.message === 'COUPON_RESERVATION_CHANGED') {
+        return res.status(409).json({
+          error: 'The coupon reservation expired or changed. Please contact support before retrying payment.',
+        });
+      }
+
+      if (error.code === 'P2002') {
+        return res.status(409).json({
+          error: 'This recipient email has already been reserved.',
+        });
+      }
+
+      console.error('[RAZORPAY_VERIFY_ERROR]', error);
+      next(error);
+    }
+  }
+);
 
 
 // DEVELOPMENT ONLY: Simulate payment outcomes.
@@ -915,6 +1610,7 @@ router.post('/gifts/activation/request', async (req, res, next) => {
     return res.status(202).json({
       message: 'Gift activation verification code sent to your email.',
       email,
+      passwordRequired: !user.passwordHash,
     });
   } catch (error) {
     next(error);

@@ -35,14 +35,28 @@ export async function sendEmail({ to, subject, html, text }) {
             text,
         });
 
-        console.log('[email-sent]', {
+        console.log('[email-result]', {
             messageId: info.messageId,
-            to,
+            accepted: info.accepted,
+            rejected: info.rejected,
+            response: info.response,
+            envelope: info.envelope,
         });
+
+        if (!info.accepted?.length || info.rejected?.length) {
+            throw new Error('SMTP did not accept all recipients.');
+        }
 
         return info;
     } catch (error) {
-        console.error('[email-error]', error.message);
+        console.error('[email-error]', {
+            message: error.message,
+            code: error.code,
+            response: error.response,
+            command: error.command,
+        });
+
         throw new Error('Unable to send email. Please try again.');
     }
 }
+
