@@ -24,6 +24,9 @@ if (process.env.NODE_ENV === 'production' && (process.env.STORAGE_DRIVER || 'loc
   throw new Error('Production requires private S3-compatible audio storage.');
 }
 const port = Number(process.env.PORT || 4000);
-const server = app.listen(port, () => console.log(`Our Stories API listening on :${port}`));
+
+const server = app.listen(port, '0.0.0.0', () => {
+  console.log(`Our Stories API listening on 0.0.0.0:${port}`);
+});
 const shutdown = async () => { server.close(); await prisma.$disconnect(); process.exit(0); };
 process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
