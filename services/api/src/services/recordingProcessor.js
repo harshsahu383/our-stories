@@ -1,6 +1,9 @@
 
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { getAudioBuffer } from './storage.js';
 
 import { prisma } from '../config/prisma.js';
 import {
@@ -128,105 +131,94 @@ export async function processRecording(recordingId) {
             throw new Error('The recording has no audio storage key.');
         }
 
-        if (process.env.STORAGE_DRIVER === 's3') {
-            throw new Error(
-                'S3 processing is not configured. Use local storage until S3 download support is implemented.'
+        // Download from the configured private storage driver into a
+        // short-lived server temp file because the OpenAI SDK consumes a file stream.
+        const audioBuffer = await getAudioBuffer(recording.originalAudioKey);
+        const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'our-stories-'));
+        const audioExt = path.extname(recording.originalAudioKey) || '.m4a';
+        const audioPath = path.join(tempDir, `${randomUUID()}${audioExt}`);
+
+        try {
+            await fs.writeFile(audioPath, audioBuffer, { mode: 0o600 });
+
+            await prisma.recording.update({
+                where: { id: recordingId },
+                data: {
+                    status: 'TRANSCRIBING',
+                    processingError: null,
+                    originalTranscript: null,
+                    detectedLanguage: null
+                }
+            });
+
+            // Detect and transcribe the language actually spoken.
+            const originalTranscript = await transcribeAudio(audioPath);
+
+            if (!originalTranscript?.trim()) {
+                throw new Error('No speech was detected in this recording.');
+            }
+
+            await prisma.recording.update({
+                where: { id: recordingId },
+                data: {
+                    status: 'TRANSLATING'
+                }
+            });
+
+            // All saved memory text is English.
+            const englishTranslation = await translateToEnglish(
+                originalTranscript
             );
-        }
 
-        const uploadDir = path.resolve(
-            process.env.UPLOAD_DIR || './uploads'
-        );
-
-        const audioPath = path.resolve(
-            uploadDir,
-            recording.originalAudioKey
-        );
-
-        if (
-            audioPath === uploadDir ||
-            !audioPath.startsWith(uploadDir + path.sep)
-        ) {
-            throw new Error('Invalid recording storage path.');
-        }
-
-        await fs.access(audioPath);
-
-        await prisma.recording.update({
-            where: { id: recordingId },
-            data: {
-                status: 'TRANSCRIBING',
-                processingError: null,
-                originalTranscript: null,
-                detectedLanguage: null
+            if (!englishTranslation?.trim()) {
+                throw new Error('English translation was empty.');
             }
-        });
 
-        // Detect and transcribe the language actually spoken.
-        const originalTranscript = await transcribeAudio(audioPath);
+            const englishText = englishTranslation.trim();
 
-        if (!originalTranscript?.trim()) {
-            throw new Error('No speech was detected in this recording.');
-        }
+            // Create the memory automatically after successful processing.
+            await prisma.memory.upsert({
+                where: {
+                    recordingId: recording.id
+                },
+                update: {
+                    transcript: englishText,
+                    translation: englishText
+                },
+                create: {
+                    userId: recording.session.userId,
+                    recordingId: recording.id,
+                    title:
+                        englishText.length > 80
+                            ? `${englishText.slice(0, 77)}...`
+                            : englishText,
+                    transcript: englishText,
+                    translation: englishText,
+                    visibility: 'PRIVATE'
+                }
+            });
 
-        await prisma.recording.update({
-            where: { id: recordingId },
-            data: {
-                status: 'TRANSLATING'
+            // Do not persist the source-language transcript.
+            await prisma.recording.update({
+                where: { id: recordingId },
+                data: {
+                    originalTranscript: null,
+                    englishTranslation: englishText,
+                    detectedLanguage: null,
+                    status: 'SAVED',
+                    processingError: null
+                }
+            });
+
+            console.log(`Recording ${recordingId} processed successfully.`);
+
+            // Once MAIN and PERMANENT_FOLLOW_UP are both saved,
+            // generate exactly one AI follow-up question.
+            if (recording.storyPromptId) {
+                await generatePromptFollowUp(recording.storyPromptId);
             }
-        });
-
-        // All saved memory text is English.
-        const englishTranslation = await translateToEnglish(
-            originalTranscript
-        );
-
-        if (!englishTranslation?.trim()) {
-            throw new Error('English translation was empty.');
-        }
-
-        const englishText = englishTranslation.trim();
-
-        // Create the memory automatically after successful processing.
-        await prisma.memory.upsert({
-            where: {
-                recordingId: recording.id
-            },
-            update: {
-                transcript: englishText,
-                translation: englishText
-            },
-            create: {
-                userId: recording.session.userId,
-                recordingId: recording.id,
-                title:
-                    englishText.length > 80
-                        ? `${englishText.slice(0, 77)}...`
-                        : englishText,
-                transcript: englishText,
-                translation: englishText,
-                visibility: 'PRIVATE'
-            }
-        });
-
-        // Do not persist the source-language transcript.
-        await prisma.recording.update({
-            where: { id: recordingId },
-            data: {
-                originalTranscript: null,
-                englishTranslation: englishText,
-                detectedLanguage: null,
-                status: 'SAVED',
-                processingError: null
-            }
-        });
-
-        console.log(`Recording ${recordingId} processed successfully.`);
-
-        // Once MAIN and PERMANENT_FOLLOW_UP are both saved,
-        // generate exactly one AI follow-up question.
-        if (recording.storyPromptId) {
-            await generatePromptFollowUp(recording.storyPromptId);
+        } finally {
+            await fs.rm(tempDir, { recursive: true, force: true });
         }
     } catch (error) {
         const message =

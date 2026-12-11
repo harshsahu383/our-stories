@@ -2,12 +2,10 @@ import { Router } from 'express';
 import multer from 'multer';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import Razorpay from 'razorpay';
 import { prisma } from '../config/prisma.js';
 import { requireAuth } from '../middleware/auth.js';
-import { saveAudio } from '../services/storage.js';
+import { saveAudio, getAudioBuffer } from '../services/storage.js';
 import { processRecording } from '../services/recordingProcessor.js';
 import {
   randomBytes,
@@ -128,13 +126,12 @@ async function issueEmailOtp(user, purpose) {
         <div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#222">
           <h2>Our Stories</h2>
           <p>
-           ${
-        purpose === 'SIGNUP'
+           ${purpose === 'SIGNUP'
           ? 'Use this code to verify your email address.'
           : purpose === 'GIFT_ACTIVATION'
             ? 'Use this code to activate your Our Stories gift.'
             : 'Use this code to reset your password.'
-}
+        }
           </p>
           <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:16px 0">
             ${code}
@@ -760,7 +757,7 @@ router.post('/gifts', requireAuth, async (req, res, next) => {
     next(error);
   }
 });
- 
+
 router.post(
   '/gifts/:giftId/coupon/validate',
   requireAuth,
@@ -2269,8 +2266,7 @@ router.post(
  * STEP 2: REVIEW RECORDING
  *
  * OpenAI is called only when the user explicitly requests a review.
- * This currently supports local storage. S3 processing needs a storage
- * download/read function before it can be enabled.
+ * Original audio is read from the configured private storage driver.
  */
 
 
@@ -2363,32 +2359,7 @@ router.get('/recordings/:recordingId/audio', requireAuth, async (req, res, next)
       return res.status(404).json({ error: 'Recording not found.' });
     }
 
-    if (process.env.STORAGE_DRIVER === 's3') {
-      return res.status(501).json({
-        error: 'S3 audio playback is not configured yet.',
-      });
-    }
-
-    const uploadDir = path.resolve(
-      process.env.UPLOAD_DIR || './uploads'
-    );
-
-    const audioPath = path.resolve(
-      uploadDir,
-      recording.originalAudioKey
-    );
-
-    // Ensure the storage key cannot escape the uploads directory.
-    if (
-      audioPath === uploadDir ||
-      !audioPath.startsWith(uploadDir + path.sep)
-    ) {
-      return res.status(400).json({
-        error: 'Invalid recording storage path.',
-      });
-    }
-
-    const audioBuffer = await fs.readFile(audioPath);
+    const audioBuffer = await getAudioBuffer(recording.originalAudioKey);
 
     res.setHeader(
       'Content-Type',
