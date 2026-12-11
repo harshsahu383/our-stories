@@ -12,6 +12,9 @@ app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',') || true }));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: 'draft-8', legacyHeaders: false }), api);
+app.get('/health-check', (_req, res) => {
+  res.json({ ok: true, message: 'Server is working' });
+});
 app.use((err, _req, res, _next) => {
   console.error('[api-error]', err);
   const status = err.status || (err.name === 'ZodError' ? 400 : 500);
