@@ -1,33 +1,19 @@
 
-import nodemailer from 'nodemailer';
+import { Resend } from 'resend';
 
-const requiredEnv = [
-    'SMTP_HOST',
-    'SMTP_PORT',
-    'SMTP_USER',
-    'SMTP_PASS',
-    'EMAIL_FROM',
-];
-
-for (const key of requiredEnv) {
-    if (!process.env[key]) {
-        throw new Error(`${key} is missing from the environment.`);
-    }
+if (!process.env.RESEND_API_KEY) {
+    throw new Error('RESEND_API_KEY is missing from the environment.');
 }
 
-const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT),
-    secure: process.env.SMTP_SECURE === 'true',
-    auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-    },
-});
+if (!process.env.EMAIL_FROM) {
+    throw new Error('EMAIL_FROM is missing from the environment.');
+}
+
+const resend = new Resend(process.env.RESEND_API_KEY);
 
 export async function sendEmail({ to, subject, html, text }) {
     try {
-        const info = await transporter.sendMail({
+        const { data, error } = await resend.emails.send({
             from: process.env.EMAIL_FROM,
             to,
             subject,
@@ -35,28 +21,23 @@ export async function sendEmail({ to, subject, html, text }) {
             text,
         });
 
-        console.log('[email-result]', {
-            messageId: info.messageId,
-            accepted: info.accepted,
-            rejected: info.rejected,
-            response: info.response,
-            envelope: info.envelope,
-        });
-
-        if (!info.accepted?.length || info.rejected?.length) {
-            throw new Error('SMTP did not accept all recipients.');
+        if (error) {
+            console.error('[email-error]', error);
+            throw new Error(error.message || 'Resend email delivery failed.');
         }
 
-        return info;
+        console.log('[email-result]', {
+            id: data?.id,
+            to,
+            status: 'accepted',
+        });
+
+        return data;
     } catch (error) {
         console.error('[email-error]', {
             message: error.message,
-            code: error.code,
-            response: error.response,
-            command: error.command,
         });
 
         throw new Error('Unable to send email. Please try again.');
     }
 }
-
