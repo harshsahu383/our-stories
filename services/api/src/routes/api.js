@@ -9,6 +9,7 @@ import { saveAudio, getAudioBuffer } from '../services/storage.js';
 import { processRecording } from '../services/recordingProcessor.js';
 import {
   randomBytes,
+  createHash,
   randomInt,
   createHmac,
   scrypt as scryptCallback,
@@ -308,7 +309,7 @@ const upload = multer({
     ) {
       cb(null, true);
     } else {
-      cb(new Error('Please upload an audio recording.'));
+      cb(Object.assign(new Error('Please upload an audio recording.'), { status: 415 }));
     }
   },
 });
@@ -2158,9 +2159,9 @@ router.post(
   upload.single('audio'),
   async (req, res, next) => {
     try {
-      if (!req.file) {
+      if (!req.file?.size) {
         return res.status(400).json({
-          error: 'Audio file is required.'
+          error: 'The recording is missing or empty. Please record again.'
         });
       }
 
@@ -2218,7 +2219,12 @@ router.post(
         });
       }
 
-      // Do not allow multiple recordings for the same answer step.
+      // A response can be lost after the insert. Only replay a success for
+      // the same bytes, prompt and answer, never for a different take.
+      const recordingId = createHash('sha256')
+        .update(`${storyPrompt.id}:${data.data.answerType}:`)
+        .update(req.file.buffer)
+        .digest('hex');
       const existingRecording = await prisma.recording.findFirst({
         where: {
           storyPromptId: storyPrompt.id,
@@ -2227,6 +2233,9 @@ router.post(
       });
 
       if (existingRecording) {
+        if (existingRecording.id === recordingId) {
+          return res.json({ recording: existingRecording });
+        }
         return res.status(409).json({
           error: 'A recording already exists for this answer step.',
           recording: existingRecording
@@ -2237,6 +2246,7 @@ router.post(
 
       const recording = await prisma.recording.create({
         data: {
+          id: recordingId,
           sessionId: session.id,
           storyPromptId: storyPrompt.id,
           answerType: data.data.answerType,

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   S3Client,
   PutObjectCommand,
@@ -25,6 +26,8 @@ if (driver === 's3') {
   }
 
   s3 = new S3Client({
+    // Bound retries during a storage outage. The app can retry the same take.
+    maxAttempts: 2,
     region: process.env.S3_REGION,
     endpoint: process.env.S3_ENDPOINT,
     forcePathStyle: true,
@@ -33,6 +36,31 @@ if (driver === 's3') {
       secretAccessKey: process.env.S3_SECRET_ACCESS_KEY
     }
   });
+}
+
+export class AudioStorageError extends Error {
+  constructor(cause) {
+    const missing = cause.code === 'ENOENT' || cause.name === 'NoSuchKey';
+    super(missing ? 'Audio file not found.' : 'Audio storage is temporarily unavailable. Please try again shortly.', { cause });
+    this.status = missing ? 404 : 503;
+  }
+}
+
+async function sendAudioCommand(command) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await s3.send(command);
+    } catch (error) {
+      // The S3 SDK doesn't classify Supabase's 544 as a transient error.
+      // Reuse the same key and buffered body for a single retry.
+      if (attempt === 1 && error.$metadata?.httpStatusCode === 544 &&
+          error.$metadata.attempts === 1) {
+        await delay(500 + Math.random() * 500);
+        continue;
+      }
+      throw new AudioStorageError(error);
+    }
+  }
 }
 
 function resolveLocalKey(key) {
@@ -48,7 +76,7 @@ export async function saveAudio(file) {
   const key = `recordings/${new Date().toISOString().slice(0, 10)}/${randomUUID()}${ext}`;
 
   if (driver === 's3') {
-    await s3.send(new PutObjectCommand({
+    await sendAudioCommand(new PutObjectCommand({
       Bucket: process.env.S3_BUCKET,
       Key: key,
       Body: file.buffer,
@@ -71,7 +99,7 @@ export async function getAudioBuffer(key) {
   if (!key) throw new Error('Recording storage key is missing.');
 
   if (driver === 's3') {
-    const response = await s3.send(new GetObjectCommand({
+    const response = await sendAudioCommand(new GetObjectCommand({
       Bucket: process.env.S3_BUCKET,
       Key: key
     }));
